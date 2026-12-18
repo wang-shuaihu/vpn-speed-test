@@ -1,0 +1,14 @@
+# 独立内核（59MB，请从 GitHub Release 自行下载放到此目录）
+mihomo_core/
+
+# 测速结果（含个人节点信息）
+*.csv
+
+# WorkBuddy 项目数据
+.workbuddy/
+
+# 临时文件
+*.tmp
+*.log
+_*.ps1
+_*.yaml
