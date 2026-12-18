@@ -3,7 +3,7 @@
 # URL 一键测速 —— 只凭 Clash 订阅链接，批量测试代理节点的真实下载速度
 #
 # 特点：
-#   * 完全独立：自带 Mihomo 内核，使用随机端口，不依赖也不修改任何代理客户端配置
+#   * 完全独立：自带/自动下载 Mihomo 内核，使用随机端口，不依赖也不修改任何代理客户端配置
 #   * 真实测速：逐节点切换后用 curl 实际下载文件测带宽（不是测延迟）
 #   * 不漏节点：节点列表由内核解析订阅后从 API 读取，兼容 Hysteria2 等所有协议
 #   * 用完即走：测完自动关闭内核、删除临时目录，并把结果导出为 CSV
@@ -17,6 +17,7 @@ Add-Type -AssemblyName System.Drawing
 
 $script:Running = $false
 $script:CorePath = Join-Path $PSScriptRoot "mihomo_core\mihomo.exe"
+$script:CoreUrl = "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip"
 $script:CoreProc = $null
 $script:TempDir = $null
 $script:Controller = ""
@@ -86,10 +87,49 @@ function Fetch-SubscriptionNodes([string]$url) {
     return [pscustomobject]@{ ProxyBlock = ($lines[$start..($end - 1)] -join "`n") }
 }
 
-function Start-TempCore([string]$proxyBlock) {
-    if (-not (Test-Path $script:CorePath)) {
-        throw "找不到测速内核 mihomo.exe。`n请从 https://github.com/MetaCubeX/mihomo/releases 下载 windows-amd64-compatible 版，`n解压后重命名为 mihomo.exe 放到脚本旁的 mihomo_core 文件夹内。"
+# 内核缺失时自动下载（GitHub Release），解压到脚本旁的 mihomo_core 目录
+function Ensure-Core {
+    if (Test-Path $script:CorePath) { return $true }
+
+    $coreDir = Split-Path $script:CorePath -Parent
+    if (-not (Test-Path $coreDir)) { New-Item -ItemType Directory -Path $coreDir -Force | Out-Null }
+    $zipPath = Join-Path $env:TEMP ("mihomo-core-" + [guid]::NewGuid().ToString("N") + ".zip")
+
+    Log "未找到测速内核，正在自动下载 Mihomo（约 22MB，仅首次）..."
+    $downloaded = $false
+    # 多种网络方式依次尝试：系统默认代理 / 本机 7890 / 直连
+    $attempts = @(
+        @{ Args = @("-fL", "--retry", "2", "--connect-timeout", "15", "--max-time", "180") },
+        @{ Args = @("-fL", "-x", "http://127.0.0.1:7890", "--retry", "1", "--connect-timeout", "15", "--max-time", "180") },
+        @{ Args = @("-fL", "--noproxy", "*", "--retry", "1", "--connect-timeout", "15", "--max-time", "180") }
+    )
+    foreach ($a in $attempts) {
+        try {
+            & curl.exe @($a.Args) -o $zipPath $script:CoreUrl 2>$null
+            if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 5MB)) { $downloaded = $true; break }
+        } catch { }
     }
+    if (-not $downloaded) {
+        throw "内核自动下载失败。请手动从 https://github.com/MetaCubeX/mihomo/releases 下载 windows-amd64-compatible 版，`n解压重命名为 mihomo.exe 放到：$coreDir"
+    }
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $exDir = Join-Path $env:TEMP ("mihomo-ex-" + [guid]::NewGuid().ToString("N"))
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $exDir)
+        $exe = Get-ChildItem -Path $exDir -Filter "*.exe" -Recurse | Select-Object -First 1
+        if (-not $exe) { throw "压缩包内未找到 exe" }
+        Copy-Item -Path $exe.FullName -Destination $script:CorePath -Force
+        Remove-Item -Path $exDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+        Log "内核已就绪：$script:CorePath"
+        return $true
+    } catch {
+        throw "内核解压失败：$($_.Exception.Message)"
+    }
+}
+
+function Start-TempCore([string]$proxyBlock) {
+    if (-not (Ensure-Core)) { throw "测速内核不可用。" }
     $script:TempDir = Join-Path $env:TEMP ("mihomo-speed-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $script:TempDir | Out-Null
     $script:ProxyPort = Get-FreePort
