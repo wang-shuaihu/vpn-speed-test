@@ -6,6 +6,8 @@
 #   * 完全独立：自带/自动下载 Mihomo 内核，使用随机端口，不依赖也不修改任何代理客户端配置
 #   * 真实测速：逐节点切换后用 curl 实际下载文件测带宽（不是测延迟）
 #   * 不漏节点：节点列表由内核解析订阅后从 API 读取，兼容 Hysteria2 等所有协议
+#   * 界面流畅：测速在后台线程执行，UI 线程只刷新结果，拖动/切换窗口不卡顿
+#   * 超时淘汰：单节点超过设定时间或持续低速即判超时，不参与最快节点推荐
 #   * 用完即走：测完自动关闭内核、删除临时目录，并把结果导出为 CSV
 #
 # 用法：双击 run_url_speedtest.bat，粘贴订阅 URL，点「开始测速」
@@ -28,6 +30,12 @@ $script:ProxyBlock = $null
 # 不内置任何订阅链接：请使用者在界面中自行粘贴。订阅信息只在本地使用。
 $script:DefaultUrl = ""
 
+# 后台作业与 UI 线程之间的通信（独立子进程，UI 完全不阻塞）
+$script:Job = $null
+$script:CancelFile = $null
+$script:CurlPidFile = $null
+$script:Timer = $null
+
 # 地区分类规则（顺序敏感，先匹配优先）
 $script:RegionRules = @(
     @{ Region = "美国";     Keys = @("美国", "US", "洛杉矶", "硅谷", "西雅图", "圣何塞", "纽约", "ISP") },
@@ -45,18 +53,103 @@ $script:RegionRules = @(
 )
 $script:RegionOrder = @("美国", "香港", "台湾", "日本", "韩国", "新加坡", "英国", "德国", "法国", "泰国", "印尼", "马来西亚", "其他")
 
-function Get-NodeRegion([string]$name) {
-    foreach ($rule in $script:RegionRules) {
-        foreach ($k in $rule.Keys) { if ($name -like "*$k*") { return $rule.Region } }
+# 后台测速脚本（在独立后台作业进程中执行，不接触任何 UI 控件，消息通过输出流回传）
+$script:WorkerCode = @'
+param($Controller, $ProxyPort, $Nodes, $DownloadBytes, $TimeoutSec, $CancelFile, $CurlPidFile, $CurlExe)
+
+function Emit([hashtable]$msg) { Write-Output $msg }
+
+$results = @()
+$idx = 0
+$total = @($Nodes).Count
+$stopped = $false
+
+try {
+    foreach ($node in $Nodes) {
+        if (Test-Path $CancelFile) { $stopped = $true; break }
+        $idx++
+        Emit @{ Type = "row"; Index = $idx; Node = [string]$node.Name; NodeType = [string]$node.Type; Total = $total }
+
+        # 1) 时延（Mihomo 官方 delay 接口）
+        $delay = -1
+        try {
+            $enc = [uri]::EscapeDataString([string]$node.Name)
+            $u = "$Controller/proxies/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000"
+            $r = Invoke-RestMethod -Uri $u -TimeoutSec 7
+            if ($null -ne $r.delay) { $delay = [int]$r.delay }
+        } catch { }
+        Emit @{ Type = "cell"; Index = $idx; Col = 2; Value = $(if ($delay -ge 0) { $delay } else { "超时" }) }
+
+        if (Test-Path $CancelFile) { $stopped = $true; break }
+
+        # 2) 切换到该节点
+        $switched = $true
+        try {
+            $body = @{ name = [string]$node.Name } | ConvertTo-Json -Compress
+            Invoke-RestMethod -Uri "$Controller/proxies/GLOBAL" -Method Put -ContentType "application/json" `
+                -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 6 | Out-Null
+            Start-Sleep -Milliseconds 400
+        } catch { $switched = $false }
+
+        if (-not $switched) {
+            Emit @{ Type = "cell"; Index = $idx; Col = 3; Value = "" }
+            Emit @{ Type = "cell"; Index = $idx; Col = 4; Value = "切换失败" }
+            Emit @{ Type = "log"; Text = ("[{0}/{1}] {2} : 节点切换失败，跳过" -f $idx, $total, $node.Name) }
+            $results += [pscustomobject]@{ Name = $node.Name; Type = $node.Type; Row = $idx - 1; Bps = 0.0; Delay = $delay; Status = "切换失败" }
+            continue
+        }
+
+        # 3) 真实下载测速：硬超时 + 持续低速熔断
+        $outFile = Join-Path $env:TEMP ("mihomo-spd-" + [guid]::NewGuid().ToString("N") + ".txt")
+        $errFile = "$outFile.err"
+        $curlArgs = @(
+            "-s", "-x", "http://127.0.0.1:$ProxyPort", "-L",
+            "--max-time", "$TimeoutSec",
+            "--speed-limit", "52428", "--speed-time", "5",
+            "-o", "NUL", "-w", "%{speed_download}|%{size_download}",
+            "https://speed.cloudflare.com/__down?bytes=$DownloadBytes"
+        )
+        $p = Start-Process -FilePath $CurlExe -ArgumentList $curlArgs -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        [IO.File]::WriteAllText($CurlPidFile, "$($p.Id)")
+        $finished = $p.WaitForExit(($TimeoutSec + 3) * 1000)
+        if (-not $finished) {
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        Remove-Item $CurlPidFile -Force -ErrorAction SilentlyContinue
+
+        $raw = ""
+        if (Test-Path $outFile) { $raw = (Get-Content $outFile -Raw).Trim() }
+        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
+
+        $bps = 0.0
+        $downSize = 0.0
+        if ($raw -match "^([0-9]+(\.[0-9]+)?)\|([0-9]+(\.[0-9]+)?)$") {
+            $bps = [double]$Matches[1]
+            $downSize = [double]$Matches[3]
+        }
+        # 未下完目标字节数即判超时/失败，不参与最快推荐
+        $completed = $finished -and ($downSize -ge ($DownloadBytes * 0.95)) -and ($bps -gt 0)
+        $status = if ($completed) { "完成" } elseif (Test-Path $CancelFile) { "已停止" } else { "超时" }
+        $mbps = [math]::Round($bps / 1MB, 2)
+
+        Emit @{ Type = "cell"; Index = $idx; Col = 3; Value = $(if ($completed) { $mbps } else { "" }) }
+        Emit @{ Type = "cell"; Index = $idx; Col = 4; Value = $status }
+        $results += [pscustomobject]@{ Name = $node.Name; Type = $node.Type; Row = $idx - 1; Bps = $(if ($completed) { $bps } else { 0.0 }); Delay = $delay; Status = $status }
+        Emit @{ Type = "log"; Text = ("[{0}/{1}] {2} : 时延 {3} ms, {4}" -f $idx, $total, $node.Name, $(if ($delay -ge 0) { $delay } else { "超时" }), $(if ($completed) { "$mbps MB/s" } else { $status })) }
     }
-    return "其他"
+} catch {
+    Emit @{ Type = "error"; Text = $_.Exception.Message }
+} finally {
+    Remove-Item $CurlPidFile -Force -ErrorAction SilentlyContinue
+    Emit @{ Type = "done"; Results = $results; Stopped = $stopped }
 }
+'@
 
 function Log([string]$msg) {
     $ts = Get-Date -Format "HH:mm:ss"
     $script:rtbLog.AppendText("[$ts] $msg`r`n")
     $script:rtbLog.ScrollToCaret()
-    [System.Windows.Forms.Application]::DoEvents()
 }
 
 function Get-FreePort {
@@ -195,17 +288,6 @@ function Load-NodesFromCore {
     return $nodes.Count
 }
 
-# 单个节点时延（Mihomo 官方 delay 接口）
-function Get-NodeDelay([string]$node) {
-    try {
-        $enc = [uri]::EscapeDataString($node)
-        $u = "$script:Controller/proxies/$enc/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000"
-        $r = Invoke-RestMethod -Uri $u -TimeoutSec 8
-        if ($null -ne $r.delay) { return [int]$r.delay }
-    } catch { }
-    return -1
-}
-
 # 自动加载：首次或换 URL 后拉取订阅并解析节点
 function Ensure-NodesLoaded {
     if (-not $script:txtUrl.Text.Trim()) {
@@ -229,19 +311,6 @@ function Ensure-NodesLoaded {
         Stop-TempCore
         return $false
     }
-}
-
-# 单个节点真实下载测速，返回字节/秒
-function Test-NodeSpeed([string]$node, [int]$bytes) {
-    $body = @{ name = $node } | ConvertTo-Json -Compress
-    Invoke-RestMethod -Uri "$script:Controller/proxies/GLOBAL" -Method Put -ContentType "application/json" `
-        -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 10 | Out-Null
-    Start-Sleep -Milliseconds 600
-    $url = "https://speed.cloudflare.com/__down?bytes=$bytes"
-    $out = & curl.exe -sS -x "http://127.0.0.1:$script:ProxyPort" -L --max-time 70 -o NUL -w "%{speed_download}" $url 2>$null
-    $bps = 0.0
-    if ($out -match "^[0-9]+(\.[0-9]+)?$") { $bps = [double]$out }
-    return $bps
 }
 
 function Show-NodePicker {
@@ -356,79 +425,133 @@ function Show-NodePicker {
     $pick.Dispose()
 }
 
+# 完成收尾（在 UI 线程执行）
+function Finish-Test([hashtable]$msg) {
+    $script:Timer.Stop()
+    $results = @($msg.Results)
+    $valid = @($results | Where-Object { $_.Bps -gt 0 } | Sort-Object Bps -Descending)
+    $bad = $results.Count - $valid.Count
+
+    if ($valid.Count -gt 0) {
+        $w = $valid[0]
+        $script:dgv.Rows[$w.Row].DefaultCellStyle.BackColor = [System.Drawing.Color]::LightGreen
+        Log "完成！最快节点：$($w.Name)  $([math]::Round($w.Bps / 1MB, 2)) MB/s（有效 $($valid.Count) 个，超时/失败 $bad 个）"
+    } else {
+        Log "测速结束：没有节点在超时时间内完成。可增大「超时秒」或减小「下载MB」后重试。"
+    }
+    $script:pb.Value = 100
+
+    $csvPath = Join-Path $PSScriptRoot "url_speedtest_results.csv"
+    $export = foreach ($r in $results) {
+        [pscustomobject]@{
+            Node      = $r.Name
+            Type      = $r.Type
+            DelayMs   = $(if ($r.Delay -ge 0) { $r.Delay } else { "" })
+            SpeedMBps = $(if ($r.Bps -gt 0) { [math]::Round($r.Bps / 1MB, 2) } else { "" })
+            Mbps      = $(if ($r.Bps -gt 0) { [math]::Round(($r.Bps * 8) / 1MB, 1) } else { "" })
+            Status    = $r.Status
+        }
+    }
+    if ($export) { $export | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8; Log "结果已保存：$csvPath" }
+
+    if ($script:Job) {
+        try { Remove-Job -Job $script:Job -Force -ErrorAction SilentlyContinue } catch { }
+        $script:Job = $null
+    }
+    Stop-TempCore
+    Log "临时内核已关闭，临时文件已清理（FlClash 全程未受影响）。"
+    $script:Running = $false
+    $script:btnStart.Enabled = $true
+    $script:btnStop.Enabled = $false
+    $script:btnSelect.Enabled = $true
+    $script:txtUrl.Enabled = $true
+    $script:numDownload.Enabled = $true
+    $script:numTimeout.Enabled = $true
+}
+
+# 定时收取后台作业的新消息并同步到 UI（Timer 在 UI 线程触发，控件访问安全）
+function Drain-JobMessages {
+    if (-not $script:Job) { return }
+    $msgs = @(Receive-Job -Job $script:Job -ErrorAction SilentlyContinue)
+    foreach ($msg in $msgs) {
+        if ($null -eq $msg) { continue }
+        switch ([string]$msg.Type) {
+            "row" {
+                $row = $script:dgv.Rows.Add($msg.Node, $msg.NodeType, "", "", "测试中")
+                $script:dgv.FirstDisplayedScrollingRowIndex = $row
+                $script:pb.Value = [int](100 * ($msg.Index - 1) / $msg.Total)
+            }
+            "cell" {
+                if ($msg.Index - 1 -lt $script:dgv.Rows.Count) {
+                    $script:dgv.Rows[$msg.Index - 1].Cells[$msg.Col].Value = $msg.Value
+                }
+            }
+            "log"   { Log $msg.Text }
+            "error" { Log "错误：$($msg.Text)" }
+            "done"  { Finish-Test $msg; return }
+        }
+    }
+    if ($script:Job.State -in @("Completed", "Failed", "Stopped")) {
+        Log "后台测速进程已结束。"
+        Finish-Test @{ Results = @(); Stopped = $false }
+    }
+}
+
 function Start-Test {
     if ($script:Running) { return }
     if (-not (Ensure-NodesLoaded)) { return }
+    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+        Log "错误：系统找不到 curl.exe（Win10 1803+ 自带）。"
+        return
+    }
+    if (-not (Test-CoreReady)) {
+        try { Start-TempCore $script:ProxyBlock } catch { Log "错误：$($_.Exception.Message)"; return }
+    }
+
+    $nodes = @()
+    foreach ($n in $script:Nodes) {
+        if ($script:SelectedNodes -and $n.Name -notin $script:SelectedNodes) { continue }
+        $nodes += $n
+    }
+    if ($nodes.Count -eq 0) { Log "没有可测节点。"; return }
+
+    $downloadBytes = [int]$script:numDownload.Value * 1MB
+    $timeoutSec = [int]$script:numTimeout.Value
+    $curlExe = (Get-Command curl.exe).Source
+
     $script:Running = $true
+    $script:CancelFile = Join-Path $script:TempDir "cancel.flag"
+    $script:CurlPidFile = Join-Path $script:TempDir "curl.pid"
+    Remove-Item -Path $script:CancelFile, $script:CurlPidFile -Force -ErrorAction SilentlyContinue
+    $script:dgv.Rows.Clear()
+    $script:pb.Value = 0
     $script:btnStart.Enabled = $false
     $script:btnStop.Enabled = $true
     $script:btnSelect.Enabled = $false
-    $script:dgv.Rows.Clear()
+    $script:txtUrl.Enabled = $false
+    $script:numDownload.Enabled = $false
+    $script:numTimeout.Enabled = $false
+    Log "开始测速：$($nodes.Count) 个节点，每个下载 $($script:numDownload.Value) MB，单节点超时 $timeoutSec 秒"
 
     try {
-        if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
-            throw "系统找不到 curl.exe（Win10 1803+ 自带），请确认 C:\Windows\System32\curl.exe 存在。"
-        }
-        if (-not (Test-CoreReady)) { Start-TempCore $script:ProxyBlock }
-
-        $nodes = @()
-        foreach ($n in $script:Nodes) {
-            if ($script:SelectedNodes -and $n.Name -notin $script:SelectedNodes) { continue }
-            $nodes += $n
-        }
-        if ($nodes.Count -eq 0) { throw "没有可测节点。" }
-
-        $downloadBytes = [int]$script:numDownload.Value * 1MB
-        Log "开始测速：$($nodes.Count) 个节点，每个下载 $($script:numDownload.Value) MB"
-        $results = @()
-        $i = 0
-        foreach ($node in $nodes) {
-            if (-not $script:Running) { throw "已手动停止" }
-            $i++
-            $row = $script:dgv.Rows.Add($node.Name, $node.Type, "", "", "测试中")
-            $script:dgv.FirstDisplayedScrollingRowIndex = $row
-            $script:pb.Value = [int](100 * $i / $nodes.Count)
-
-            $delay = Get-NodeDelay $node.Name
-            $delayText = $(if ($delay -ge 0) { $delay } else { "超时" })
-            $script:dgv.Rows[$row].Cells[2].Value = $delayText
-            [System.Windows.Forms.Application]::DoEvents()
-
-            $bps = Test-NodeSpeed $node.Name $downloadBytes
-            $mbps = [math]::Round($bps / 1MB, 2)
-            $script:dgv.Rows[$row].Cells[3].Value = $mbps
-            $script:dgv.Rows[$row].Cells[4].Value = "完成"
-            $results += [pscustomobject]@{ Name = $node.Name; Type = $node.Type; Row = $row; Bps = $bps; Delay = $delay }
-            Log ("[{0}/{1}] {2} : 时延 {3} ms, {4} MB/s" -f $i, $nodes.Count, $node.Name, $delayText, $mbps)
-            [System.Windows.Forms.Application]::DoEvents()
-        }
-
-        $winner = $results | Sort-Object Bps -Descending | Select-Object -First 1
-        $script:dgv.Rows[$winner.Row].DefaultCellStyle.BackColor = [System.Drawing.Color]::LightGreen
-        $script:pb.Value = 100
-        Log "完成！最快节点：$($winner.Name)  $([math]::Round($winner.Bps / 1MB, 2)) MB/s"
-
-        $csvPath = Join-Path $PSScriptRoot "url_speedtest_results.csv"
-        $export = foreach ($r in $results) {
-            [pscustomobject]@{
-                Node = $r.Name
-                Type = $r.Type
-                DelayMs = $(if ($r.Delay -ge 0) { $r.Delay } else { "" })
-                SpeedMBps = [math]::Round($r.Bps / 1MB, 2)
-                Mbps = [math]::Round(($r.Bps * 8) / 1MB, 1)
-            }
-        }
-        $export | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
-        Log "结果已保存：$csvPath"
+        $worker = [scriptblock]::Create($script:WorkerCode)
+        $script:Job = Start-Job -ScriptBlock $worker -ArgumentList @(
+            $script:Controller, $script:ProxyPort, $nodes, $downloadBytes, $timeoutSec,
+            $script:CancelFile, $script:CurlPidFile, $curlExe
+        )
+        $script:Timer.Start()
     } catch {
-        if ($_.Exception.Message -ne "已手动停止") { Log "错误：$($_.Exception.Message)" }
-    } finally {
+        $script:Timer.Stop()
+        Log "启动测速失败：$($_.Exception.Message)"
+        if ($script:Job) { try { Remove-Job -Job $script:Job -Force -ErrorAction SilentlyContinue } catch { }; $script:Job = $null }
         Stop-TempCore
-        Log "临时内核已关闭，临时文件已清理（FlClash 全程未受影响）。"
         $script:Running = $false
         $script:btnStart.Enabled = $true
         $script:btnStop.Enabled = $false
         $script:btnSelect.Enabled = $true
+        $script:txtUrl.Enabled = $true
+        $script:numDownload.Enabled = $true
+        $script:numTimeout.Enabled = $true
     }
 }
 
@@ -442,8 +565,8 @@ $form.MaximizeBox = $false
 
 $lblHint = New-Object System.Windows.Forms.Label
 $lblHint.Location = New-Object System.Drawing.Point(20, 10)
-$lblHint.Size = New-Object System.Drawing.Size(880, 22)
-$lblHint.Text = "先粘贴 Clash 订阅 URL，点「开始测速」即可；独立内核真实下载测速，不碰本机代理。"
+$lblHint.Size = New-Object System.Drawing.Size(890, 22)
+$lblHint.Text = "粘贴 Clash 订阅 URL 后点「开始测速」；超时或持续低速的节点自动淘汰，不参与最快推荐。"
 $form.Controls.Add($lblHint)
 
 $lblUrl = New-Object System.Windows.Forms.Label
@@ -472,28 +595,42 @@ $numDownload.Maximum = 1000
 $numDownload.Value = 50
 $form.Controls.Add($numDownload)
 
+$lblTimeout = New-Object System.Windows.Forms.Label
+$lblTimeout.Location = New-Object System.Drawing.Point(152, 74)
+$lblTimeout.Size = New-Object System.Drawing.Size(62, 22)
+$lblTimeout.Text = "超时秒:"
+$form.Controls.Add($lblTimeout)
+
+$numTimeout = New-Object System.Windows.Forms.NumericUpDown
+$numTimeout.Location = New-Object System.Drawing.Point(216, 71)
+$numTimeout.Size = New-Object System.Drawing.Size(58, 23)
+$numTimeout.Minimum = 5
+$numTimeout.Maximum = 120
+$numTimeout.Value = 25
+$form.Controls.Add($numTimeout)
+
 $btnStart = New-Object System.Windows.Forms.Button
-$btnStart.Location = New-Object System.Drawing.Point(160, 68)
-$btnStart.Size = New-Object System.Drawing.Size(110, 32)
+$btnStart.Location = New-Object System.Drawing.Point(292, 68)
+$btnStart.Size = New-Object System.Drawing.Size(100, 32)
 $btnStart.Text = "开始测速"
 $form.Controls.Add($btnStart)
 
 $btnStop = New-Object System.Windows.Forms.Button
-$btnStop.Location = New-Object System.Drawing.Point(280, 68)
-$btnStop.Size = New-Object System.Drawing.Size(80, 32)
+$btnStop.Location = New-Object System.Drawing.Point(402, 68)
+$btnStop.Size = New-Object System.Drawing.Size(72, 32)
 $btnStop.Text = "停止"
 $btnStop.Enabled = $false
 $form.Controls.Add($btnStop)
 
 $btnSelect = New-Object System.Windows.Forms.Button
-$btnSelect.Location = New-Object System.Drawing.Point(370, 68)
-$btnSelect.Size = New-Object System.Drawing.Size(115, 32)
+$btnSelect.Location = New-Object System.Drawing.Point(484, 68)
+$btnSelect.Size = New-Object System.Drawing.Size(105, 32)
 $btnSelect.Text = "选择节点"
 $form.Controls.Add($btnSelect)
 
 $pb = New-Object System.Windows.Forms.ProgressBar
-$pb.Location = New-Object System.Drawing.Point(500, 73)
-$pb.Size = New-Object System.Drawing.Size(390, 22)
+$pb.Location = New-Object System.Drawing.Point(604, 73)
+$pb.Size = New-Object System.Drawing.Size(286, 22)
 $pb.Minimum = 0
 $pb.Maximum = 100
 $form.Controls.Add($pb)
@@ -510,11 +647,11 @@ $dgv.Columns.Add("Type", "类型") | Out-Null
 $dgv.Columns.Add("Delay", "时延ms") | Out-Null
 $dgv.Columns.Add("Speed", "速度MB/s") | Out-Null
 $dgv.Columns.Add("Status", "状态") | Out-Null
-$dgv.Columns[0].Width = 380
+$dgv.Columns[0].Width = 360
 $dgv.Columns[1].Width = 100
 $dgv.Columns[2].Width = 100
 $dgv.Columns[3].Width = 140
-$dgv.Columns[4].Width = 120
+$dgv.Columns[4].Width = 130
 $form.Controls.Add($dgv)
 
 $rtbLog = New-Object System.Windows.Forms.RichTextBox
@@ -533,12 +670,37 @@ $script:rtbLog = $rtbLog
 $script:pb = $pb
 $script:txtUrl = $txtUrl
 $script:numDownload = $numDownload
+$script:numTimeout = $numTimeout
+
+$script:Timer = New-Object System.Windows.Forms.Timer
+$script:Timer.Interval = 150
+$script:Timer.Add_Tick({ Drain-JobMessages })
+
+function Stop-CurrentCurl {
+    if ($script:CurlPidFile -and (Test-Path $script:CurlPidFile)) {
+        $cpid = 0
+        $txt = (Get-Content $script:CurlPidFile -Raw -ErrorAction SilentlyContinue).Trim()
+        if ([int]::TryParse($txt, [ref]$cpid) -and $cpid -gt 0) {
+            Stop-Process -Id $cpid -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 $btnStart.Add_Click({ Start-Test })
-$btnStop.Add_Click({ $script:Running = $false; Log "正在停止..." })
+$btnStop.Add_Click({
+    if ($script:CancelFile) { [IO.File]::WriteAllText($script:CancelFile, "1") }
+    Stop-CurrentCurl
+    Log "正在停止..."
+})
 $btnSelect.Add_Click({ Show-NodePicker })
 $txtUrl.Add_TextChanged({ $script:ProxyBlock = $null; $script:Nodes = @() })
-$form.Add_FormClosing({ $script:Running = $false; Stop-TempCore })
+$form.Add_FormClosing({
+    if ($script:CancelFile) { [IO.File]::WriteAllText($script:CancelFile, "1") }
+    Stop-CurrentCurl
+    if ($script:Timer) { $script:Timer.Stop() }
+    if ($script:Job) { try { Stop-Job -Job $script:Job -Force -ErrorAction SilentlyContinue; Remove-Job -Job $script:Job -Force -ErrorAction SilentlyContinue } catch { } }
+    Stop-TempCore
+})
 $form.Add_Shown({ Ensure-NodesLoaded | Out-Null })
 
 [System.Windows.Forms.Application]::Run($form)
