@@ -27,8 +27,30 @@ $script:ProxyPort = 0
 $script:Nodes = @()
 $script:SelectedNodes = $null
 $script:ProxyBlock = $null
-# 不内置任何订阅链接：请使用者在界面中自行粘贴。订阅信息只在本地使用。
-$script:DefaultUrl = ""
+# 不内置订阅链接；仅在本机保存上次成功加载的地址，下次启动自动回填。
+$script:SettingsPath = Join-Path $PSScriptRoot "url_speedtest_settings.json"
+
+function Get-SavedSubscriptionUrl {
+    if (-not (Test-Path -LiteralPath $script:SettingsPath)) { return "" }
+    try {
+        $settings = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $url = ([string]$settings.SubscriptionUrl).Trim()
+        if ($url -match '^https?://') { return $url }
+    } catch { }
+    return ""
+}
+
+function Save-SubscriptionUrl([string]$Url) {
+    $Url = $Url.Trim()
+    if (-not $Url) { return }
+    try {
+        @{ SubscriptionUrl = $Url } | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+    } catch {
+        Log "订阅地址保存失败：$($_.Exception.Message)"
+    }
+}
+
+$script:DefaultUrl = Get-SavedSubscriptionUrl
 
 # 后台作业与 UI 线程之间的通信（独立子进程，UI 完全不阻塞）
 $script:Job = $null
@@ -304,6 +326,7 @@ function Ensure-NodesLoaded {
         Stop-TempCore
         Start-TempCore $script:ProxyBlock
         $cnt = Load-NodesFromCore
+        Save-SubscriptionUrl $script:txtUrl.Text
         Log "已加载 $cnt 个节点：$((@($script:Nodes.Name) | Select-Object -First 4) -join '、') ..."
         return $true
     } catch {

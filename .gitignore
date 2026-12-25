@@ -1,8 +1,9 @@
 # 独立内核（59MB，请从 GitHub Release 自行下载放到此目录）
 mihomo_core/
 
-# 测速结果（含个人节点信息）
+# 测速结果和本机设置（含个人节点、订阅信息）
 *.csv
+url_speedtest_settings.json
 
 # WorkBuddy 项目数据
 .workbuddy/
