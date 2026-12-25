@@ -336,6 +336,23 @@ function Ensure-NodesLoaded {
     }
 }
 
+function Get-NodeRegion([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return "其他" }
+    foreach ($rule in $script:RegionRules) {
+        foreach ($key in $rule.Keys) {
+            # 英文缩写按完整单词匹配，避免 US/HK 等误伤节点名称中的其他英文。
+            if ($key -cmatch '^[A-Z]{2,3}$') {
+                if ($Name -match "(?i)(?<![A-Z])$([regex]::Escape($key))(?![A-Z])") {
+                    return [string]$rule.Region
+                }
+            } elseif ($Name.IndexOf([string]$key, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return [string]$rule.Region
+            }
+        }
+    }
+    return "其他"
+}
+
 function Show-NodePicker {
     if (-not (Ensure-NodesLoaded)) { return }
     $items = @($script:Nodes.Name)
